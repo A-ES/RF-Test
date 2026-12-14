@@ -31,11 +31,13 @@ export interface Session {
 interface TokenPayload {
   uid: string;
   iat: number;
+  sv?: number; // SEC-07: sessionVersion
 }
 
-// In-memory cache for verified sessions: userId -> { session, expiresAt }
+// In-memory cache for verified sessions: userId -> { session, sessionVersion, expiresAt }
 interface CachedSession {
   session: Session;
+  sessionVersion: number;
   expiresAt: number;
 }
 const globalForSession = globalThis as unknown as {
@@ -69,13 +71,17 @@ function sign(payload: string): string {
 }
 
 /**
- * Creates a tamper-evident session token. The payload only carries the user id;
- * the organization id is NEVER trusted from the client and is always resolved
- * from the database in `getSession`.
+ * Creates a tamper-evident session token. The payload carries the user id and
+ * session version (SEC-07); the organization id is NEVER trusted from the client
+ * and is always resolved from the database in `getSession`.
  */
-export function createSessionToken(userId: string, now: number = Date.now()): string {
+export function createSessionToken(
+  userId: string,
+  sessionVersion: number = 1,
+  now: number = Date.now(),
+): string {
   const payload = Buffer.from(
-    JSON.stringify({ uid: userId, iat: now } satisfies TokenPayload),
+    JSON.stringify({ uid: userId, sv: sessionVersion, iat: now } satisfies TokenPayload),
   ).toString("base64url");
   return `${payload}.${sign(payload)}`;
 }
@@ -125,8 +131,12 @@ export async function getSession(): Promise<Session | null> {
 
   // Check in-memory cache
   const cached = sessionCache.get(verified.uid);
+  const tokenVersion = verified.sv ?? 1;
   if (cached && cached.expiresAt > Date.now()) {
-    return cached.session;
+    if (cached.sessionVersion === tokenVersion) {
+      return cached.session;
+    }
+    invalidateSessionCache(verified.uid);
   }
 
   // Deduplicate in-flight DB lookup for the same session
@@ -147,6 +157,7 @@ export async function getSession(): Promise<Session | null> {
           role: true,
           avatarInitials: true,
           isRFTeam: true,
+          sessionVersion: true,
           organization: {
             select: {
               id: true,
@@ -157,6 +168,13 @@ export async function getSession(): Promise<Session | null> {
         },
       });
       if (!user) return null;
+
+      // SEC-07: Verify token sessionVersion matches database user sessionVersion
+      const dbVersion = user.sessionVersion ?? 1;
+      if (tokenVersion !== dbVersion) {
+        invalidateSessionCache(verified.uid);
+        return null;
+      }
 
       const session: Session = {
         mode: "CLIENT",
@@ -173,6 +191,7 @@ export async function getSession(): Promise<Session | null> {
       // Cache combined session in memory
       sessionCache.set(verified.uid, {
         session,
+        sessionVersion: dbVersion,
         expiresAt: Date.now() + SESSION_CACHE_TTL_MS,
       });
 
@@ -186,9 +205,25 @@ export async function getSession(): Promise<Session | null> {
   return lookupPromise;
 }
 
-export async function setSessionCookie(userId: string): Promise<void> {
+export async function setSessionCookie(
+  userId: string,
+  sessionVersion?: number,
+): Promise<void> {
+  let sv = sessionVersion;
+  if (sv === undefined) {
+    try {
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { sessionVersion: true },
+      });
+      sv = user?.sessionVersion ?? 1;
+    } catch {
+      sv = 1;
+    }
+  }
+
   const store = await cookies();
-  store.set(SESSION_COOKIE, createSessionToken(userId), {
+  store.set(SESSION_COOKIE, createSessionToken(userId, sv), {
     httpOnly: true,
     sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
@@ -204,7 +239,32 @@ export async function clearSessionCookie(): Promise<void> {
     const verified = verifySessionToken(token);
     if (verified) {
       invalidateSessionCache(verified.uid);
+      // SEC-07: Increment sessionVersion in the database on logout
+      try {
+        await prisma.user.update({
+          where: { id: verified.uid },
+          data: { sessionVersion: { increment: 1 } },
+        });
+      } catch {
+        // Safe to ignore if user does not exist or database update fails
+      }
     }
   }
   store.delete(SESSION_COOKIE);
+}
+
+/**
+ * SEC-07: Invalidate all active sessions for a user by incrementing sessionVersion
+ * (called on password change, password reset, or account compromise).
+ */
+export async function revokeAllUserSessions(userId: string): Promise<void> {
+  invalidateSessionCache(userId);
+  try {
+    await prisma.user.update({
+      where: { id: userId },
+      data: { sessionVersion: { increment: 1 } },
+    });
+  } catch {
+    // Ignore error if user record does not exist
+  }
 }

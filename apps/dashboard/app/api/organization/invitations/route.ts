@@ -1,7 +1,7 @@
 import { getSession } from "@/app/lib/session";
 import { prisma } from "@/app/lib/db";
 import { writeAuditLog } from "@/app/lib/audit";
-import { createInviteToken } from "@/app/lib/invite-token";
+import { createInviteToken, hashInviteToken } from "@/app/lib/invite-token";
 import { sendEmail } from "@/app/lib/email";
 import { rateLimit } from "@/app/lib/rate-limit";
 import { getAppUrl } from "@/app/lib/url";
@@ -234,7 +234,7 @@ export async function POST(request: Request): Promise<Response> {
 
   await prisma.invitation.update({
     where: { id: invitation.id },
-    data: { token },
+    data: { token: hashInviteToken(token) },
   });
 
   const appUrl = getAppUrl(request);

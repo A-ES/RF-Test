@@ -5,6 +5,7 @@
  * Enforces assertOrderApproved(order). Payment can only be recorded for approved orders.
  */
 import { getSession } from "@/app/lib/session";
+import { prisma } from "@/app/lib/db";
 import { recordOrderPayment, OrderOperationError } from "@/app/lib/orders/order-service";
 import { OrderApprovalError } from "@/app/lib/orders/approval";
 
@@ -23,6 +24,15 @@ export async function POST(
   if (!session) return json({ error: "Unauthorized" }, 401);
 
   const { id } = await ctx.params;
+
+  // SEC-05: Load order scoped to session's organization ID before payment processing
+  const orderExists = await prisma.order.findFirst({
+    where: { id, organizationId: session.organizationId },
+    select: { id: true, status: true, organizationId: true },
+  });
+  if (!orderExists) {
+    return json({ error: "Order not found" }, 404);
+  }
 
   let payload: unknown;
   try {

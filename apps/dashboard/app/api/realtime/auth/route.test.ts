@@ -101,4 +101,26 @@ describe("POST /api/realtime/auth", () => {
       "usr_a",
     );
   });
+
+  it("SEC-11: ignores any client-supplied capability in request input", async () => {
+    h.getSession.mockResolvedValue(sessionFor("org_a"));
+    h.isRealtimeConfigured.mockReturnValue(true);
+
+    const res = await POST(
+      new Request("http://localhost/api/realtime/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          channel: orgChannel("org_a", "messages"),
+          capability: '{"*":["*"]}', // Malicious client attempt to elevate capability
+        }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    // Verified that only the org-scoped channel and authenticated user ID were passed
+    expect(h.createChannelTokenRequest).toHaveBeenCalledWith(
+      "rf-intel:org:org_a:messages",
+      "usr_a",
+    );
+  });
 });

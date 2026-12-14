@@ -81,6 +81,7 @@ vi.mock("@/app/lib/email", () => ({ sendEmail: h.sendEmail }));
 // Stub invite token so we don't need AUTH_SECRET in tests
 vi.mock("@/app/lib/invite-token", () => ({
   createInviteToken: vi.fn(() => "signed_token_stub"),
+  hashInviteToken: vi.fn((token: string) => `hash_${token}`),
 }));
 // Stub rate-limit to always allow in tests
 vi.mock("@/app/lib/rate-limit", () => ({
@@ -170,9 +171,9 @@ describe("POST /api/organization/invitations", () => {
         }),
       }),
     );
-    // Token patched after creation
+    // Token patched after creation (SEC-12: token hash stored)
     expect(h.invUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({ data: { token: "signed_token_stub" } }),
+      expect.objectContaining({ data: { token: "hash_signed_token_stub" } }),
     );
     // Email sent
     expect(h.sendEmail).toHaveBeenCalledWith(

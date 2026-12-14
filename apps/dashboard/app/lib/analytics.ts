@@ -49,8 +49,11 @@ export function trackEvent(
   };
 
   if (typeof window !== "undefined") {
-    // Client-side event dispatch
-    console.log(`[ANALYTICS] ${event}`, payload);
+    // Client-side event dispatch: only log event name in development builds,
+    // never logging internal user IDs or full event payloads to the browser console (SEC-26).
+    if (process.env.NODE_ENV === "development") {
+      console.log(`[ANALYTICS] ${event}`);
+    }
     try {
       window.dispatchEvent(
         new CustomEvent("rf_analytics_event", { detail: payload }),

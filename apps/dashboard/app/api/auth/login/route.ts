@@ -3,6 +3,7 @@ import { setSessionCookie } from "@/app/lib/session";
 import { withTiming } from "@/app/lib/timing";
 import { writeAuditLog } from "@/app/lib/audit";
 import { verifyPassword, hashPassword, DUMMY_HASH } from "@rf-intelligence/db";
+import { checkAuthRateLimit, recordAuthFailure } from "@/app/lib/auth-rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -38,6 +39,17 @@ export async function POST(request: Request): Promise<Response> {
       );
     }
 
+    const ip = getClientIp(request);
+
+    // SEC-08: 5 attempts per 15 minutes per IP and email combination with temporary lockout
+    const rateLimitCheck = await checkAuthRateLimit({ ip, email, action: "login" });
+    if (!rateLimitCheck.allowed) {
+      return Response.json(
+        { error: "Too many attempts. Please try again later." },
+        { status: 429 },
+      );
+    }
+
     const user = await prisma.user.findUnique({
       where: { email },
       select: { id: true, passwordHash: true, organizationId: true },
@@ -50,21 +62,14 @@ export async function POST(request: Request): Promise<Response> {
     const valid = user != null && user.passwordHash != null && verification.valid;
 
     if (!user || !valid) {
-      const ip = getClientIp(request);
-      const timestamp = new Date().toISOString();
       const orgId = user?.organizationId || (await prisma.organization.findFirst({ select: { id: true } }))?.id || "";
 
-      await writeAuditLog({
+      await recordAuthFailure({
+        ip,
+        email,
+        action: "LOGIN_FAILED",
         organizationId: orgId,
         userId: user?.id,
-        action: "LOGIN_FAILED",
-        entityType: "User",
-        entityId: user?.id ?? email,
-        metadata: {
-          email,
-          ip,
-          timestamp,
-        },
       });
 
       return Response.json({ error: "Invalid email or password" }, { status: 401 });

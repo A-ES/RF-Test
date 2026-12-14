@@ -34,6 +34,95 @@ export function setWhatsAppMediaFetcher(
   activeMediaFetcher = fetcher;
 }
 
+export const ALLOWED_META_MEDIA_HOSTS = [
+  "lookaside.fbsbx.com",
+  "graph.facebook.com",
+  "fbcdn.net",
+  "fbsbx.com",
+  "facebook.com",
+  "whatsapp.net",
+];
+
+export function isAllowedMetaMediaHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return ALLOWED_META_MEDIA_HOSTS.some(
+    (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+  );
+}
+
+export const MAX_MEDIA_DOWNLOAD_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+
+/**
+ * Downloads media from Meta with security checks:
+ * 1. Only sends Bearer token to allowlisted Meta CDN hosts.
+ * 2. Rejects redirects to non-allowlisted hosts.
+ * 3. Enforces a maximum download size.
+ */
+export async function downloadMetaMediaSafe(
+  initialUrl: string,
+  token: string,
+  maxSizeBytes = MAX_MEDIA_DOWNLOAD_SIZE_BYTES,
+): Promise<{ buffer: Buffer; mimeType?: string }> {
+  let currentUrl = initialUrl;
+  let redirectCount = 0;
+  const MAX_REDIRECTS = 3;
+
+  while (redirectCount <= MAX_REDIRECTS) {
+    const parsed = new URL(currentUrl);
+    if (!isAllowedMetaMediaHost(parsed.hostname)) {
+      throw new Error(`Untrusted media host rejected: ${parsed.hostname}`);
+    }
+
+    const headers: Record<string, string> = {};
+    if (isAllowedMetaMediaHost(parsed.hostname)) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const downloadRes = await fetch(currentUrl, {
+      headers,
+      redirect: "manual",
+    });
+
+    if (downloadRes.status >= 300 && downloadRes.status < 400) {
+      const location = downloadRes.headers.get("location");
+      if (!location) {
+        throw new Error(`Media download redirect missing location header (${downloadRes.status})`);
+      }
+      const nextUrl = new URL(location, currentUrl);
+      if (!isAllowedMetaMediaHost(nextUrl.hostname)) {
+        throw new Error(`Untrusted redirect host in media download: ${nextUrl.hostname}`);
+      }
+      currentUrl = nextUrl.toString();
+      redirectCount++;
+      continue;
+    }
+
+    if (!downloadRes.ok) {
+      throw new Error(`Meta media download failed (${downloadRes.status})`);
+    }
+
+    const contentLength = Number.parseInt(
+      downloadRes.headers.get("content-length") || "0",
+      10,
+    );
+    if (contentLength > maxSizeBytes) {
+      throw new Error(`Media download size ${contentLength} bytes exceeds limit of ${maxSizeBytes} bytes`);
+    }
+
+    const arrayBuf = await downloadRes.arrayBuffer();
+    if (arrayBuf.byteLength > maxSizeBytes) {
+      throw new Error(`Media download size ${arrayBuf.byteLength} bytes exceeds limit of ${maxSizeBytes} bytes`);
+    }
+
+    return {
+      buffer: Buffer.from(arrayBuf),
+      mimeType: downloadRes.headers.get("content-type") || undefined,
+    };
+  }
+
+  throw new Error("Too many redirects during media download");
+}
+
 /**
  * Download media binary via Meta Graph API.
  */
@@ -72,18 +161,14 @@ export async function fetchMetaMedia(
     );
   }
 
-  const downloadRes = await fetch(metaData.url, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const { buffer, mimeType: responseMime } = await downloadMetaMediaSafe(
+    metaData.url,
+    token,
+  );
 
-  if (!downloadRes.ok) {
-    throw new Error(`Meta media download failed (${downloadRes.status})`);
-  }
-
-  const arrayBuf = await downloadRes.arrayBuffer();
   return {
-    buffer: Buffer.from(arrayBuf),
-    mimeType: metaData.mime_type || "application/octet-stream",
+    buffer,
+    mimeType: metaData.mime_type || responseMime || "application/octet-stream",
     filename: `${mediaId}`,
   };
 }

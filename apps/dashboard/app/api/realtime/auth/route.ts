@@ -42,6 +42,8 @@ async function authorize(
     if (!session) return json({ error: "Unauthorized" }, 401);
 
     const channel = channelFrom(request, body);
+    // SEC-11: Token capabilities are strictly built server-side from session.organizationId.
+    // Client-supplied capability parameters are completely ignored to prevent unauthorized channel access.
     if (!channel) {
       if (!isRealtimeConfigured()) {
         return json(
@@ -76,6 +78,7 @@ async function authorize(
     }
 
     try {
+      // Channel is verified to belong exclusively to session.organizationId
       const tokenRequest = await createChannelTokenRequest(
         channel,
         session.userId,

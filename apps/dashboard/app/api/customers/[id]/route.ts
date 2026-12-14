@@ -36,6 +36,17 @@ export async function GET(
 
   if (!customer) return json({ error: "Customer not found" }, 404);
 
+  // SEC-06: Scoped access for CLIENT_EMPLOYEE
+  if (
+    session.role === "CLIENT_EMPLOYEE" &&
+    customer.assignedEmployeeId !== session.userId
+  ) {
+    return json(
+      { error: "Forbidden: You only have access to customers assigned to you" },
+      403,
+    );
+  }
+
   const totalSpendMinor = customer.orders.reduce((sum, o) => sum + (o.totalMinor || 0), 0);
 
   return json({
@@ -67,6 +78,26 @@ export async function PATCH(
     where: { id, organizationId: session.organizationId },
   });
   if (!existing) return json({ error: "Customer not found" }, 404);
+
+  // SEC-06: Scoped edit access for CLIENT_EMPLOYEE
+  if (
+    session.role === "CLIENT_EMPLOYEE" &&
+    existing.assignedEmployeeId !== session.userId
+  ) {
+    return json(
+      { error: "Forbidden: You can only edit customers assigned to you" },
+      403,
+    );
+  }
+
+  // Sensitive fields (financial terms, employee assignment) require ADMIN or CLIENT_ADMIN
+  const isPrivileged = session.role === "ADMIN" || session.role === "CLIENT_ADMIN";
+  if (!isPrivileged && (body.assignedEmployeeId !== undefined || body.paymentTermsDays !== undefined || body.taxId !== undefined)) {
+    return json(
+      { error: "Forbidden: Only administrators can modify financial terms or reassign customers" },
+      403,
+    );
+  }
 
   const updated = await prisma.customer.update({
     where: { id },

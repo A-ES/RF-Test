@@ -130,18 +130,75 @@ export async function getObjectText(key: string, maxBytes: number): Promise<stri
   return Buffer.from(bytes.slice(0, maxBytes)).toString("utf8");
 }
 
+export const ALLOWED_DOWNLOAD_CONTENT_TYPES = new Set([
+  "application/pdf",
+  "text/csv",
+  "text/plain",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "application/json",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-excel",
+]);
+
+const EXTENSION_CONTENT_TYPE_MAP: Record<string, string> = {
+  pdf: "application/pdf",
+  csv: "text/csv",
+  txt: "text/plain",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  json: "application/json",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  xls: "application/vnd.ms-excel",
+};
+
+export function sanitizeDownloadFilename(input?: string): string {
+  if (!input) return "download.bin";
+  // Remove path separators and traversal
+  const basename = input.split(/[/\\]/).pop() || "download.bin";
+  // Strip control chars, newlines, and quotes
+  const cleaned = basename
+    .replace(/[\x00-\x1F\x7F"';]/g, "")
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .slice(0, 120);
+  return cleaned || "download.bin";
+}
+
+export function resolveSafeContentType(
+  suggestedType?: string,
+  filename?: string,
+): string {
+  if (suggestedType && ALLOWED_DOWNLOAD_CONTENT_TYPES.has(suggestedType.toLowerCase())) {
+    return suggestedType.toLowerCase();
+  }
+  if (filename) {
+    const ext = filename.split(".").pop()?.toLowerCase();
+    if (ext && EXTENSION_CONTENT_TYPE_MAP[ext]) {
+      return EXTENSION_CONTENT_TYPE_MAP[ext];
+    }
+  }
+  return "application/octet-stream";
+}
+
 export async function createPresignedDownload(params: {
   key: string;
   expiresIn?: number;
   filename?: string;
+  contentType?: string;
 }): Promise<string> {
   const config = getStorageConfig();
+  const sanitizedFilename = sanitizeDownloadFilename(params.filename || params.key.split("/").pop());
+  const safeContentType = resolveSafeContentType(params.contentType, sanitizedFilename);
+
   const command = new GetObjectCommand({
     Bucket: config.bucket,
     Key: params.key,
-    ResponseContentDisposition: params.filename
-      ? `inline; filename="${encodeURIComponent(params.filename)}"`
-      : undefined,
+    // SEC-18: Enforce attachment disposition with sanitized filename and server-allowlisted content type
+    ResponseContentDisposition: `attachment; filename="${sanitizedFilename}"`,
+    ResponseContentType: safeContentType,
   });
 
   return getSignedUrl(getClient(config), command, {

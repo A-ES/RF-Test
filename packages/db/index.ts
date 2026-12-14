@@ -4,40 +4,70 @@ const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
 };
 
+/**
+ * Resolves and validates the database connection string based on the application runtime.
+ * SEC-24:
+ * - Admin app (RF_APP=admin) must strictly use ADMIN_DATABASE_URL (or ADMIN_DATABASE_URL_LOCAL in dev).
+ *   Never fall back to DATABASE_URL. Throws if missing.
+ * - Dashboard app must never load or match the admin connection string or rf_admin_app role.
+ */
+export function resolveDatabaseUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const isProd = env.NODE_ENV === "production";
+  const isAdminApp = env.RF_APP === "admin";
+
+  let rawUrl: string | undefined;
+  if (isAdminApp) {
+    rawUrl = !isProd && env.ADMIN_DATABASE_URL_LOCAL
+      ? env.ADMIN_DATABASE_URL_LOCAL
+      : env.ADMIN_DATABASE_URL;
+    if (!rawUrl) {
+      throw new Error(
+        "ADMIN_DATABASE_URL is not set. The admin app requires ADMIN_DATABASE_URL to be set in environment variables.",
+      );
+    }
+  } else {
+    // In production, ignore DATABASE_URL_LOCAL and always use the production DATABASE_URL
+    rawUrl = !isProd && env.DATABASE_URL_LOCAL
+      ? env.DATABASE_URL_LOCAL
+      : env.DATABASE_URL;
+
+    // SEC-24: Ensure the dashboard can never load the admin connection string
+    if (rawUrl) {
+      if (
+        (env.ADMIN_DATABASE_URL && rawUrl === env.ADMIN_DATABASE_URL) ||
+        (env.ADMIN_DATABASE_URL_LOCAL && rawUrl === env.ADMIN_DATABASE_URL_LOCAL)
+      ) {
+        throw new Error(
+          "Security violation: Dashboard cannot use ADMIN_DATABASE_URL. The dashboard must use a tenant-scoped DATABASE_URL.",
+        );
+      }
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.username === "rf_admin_app") {
+          throw new Error(
+            "Security violation: Dashboard connection string cannot use the admin database role (rf_admin_app).",
+          );
+        }
+      } catch (e: any) {
+        if (e.message?.startsWith("Security violation:")) throw e;
+      }
+    }
+  }
+
+  return rawUrl;
+}
+
 function createPrismaClient(): PrismaClient {
   const isDev = process.env.NODE_ENV === "development";
-  const isProd = process.env.NODE_ENV === "production";
+  const isAdminApp = process.env.RF_APP === "admin";
 
   /*
    * Two applications share this package and must not share a credential.
    *
    *   apps/dashboard  -> DATABASE_URL      (tenant-scoped; must NOT bypass RLS)
    *   apps/admin      -> ADMIN_DATABASE_URL (cross-tenant rf_admin_app role; BYPASSRLS)
-   *
-   * The admin app sets RF_APP=admin, which selects ADMIN_DATABASE_URL. Falling
-   * back to DATABASE_URL in that case is deliberately a loud error rather than a
-   * silent default: if the admin project were ever configured with only
-   * DATABASE_URL set, quietly borrowing it would give the console the tenant
-   * credential and turn every cross-tenant query into an empty result — or, far
-   * worse, hand the tenant credential to a BYPASSRLS-expecting code path.
    */
-  const isAdminApp = process.env.RF_APP === "admin";
-  let rawUrl: string | undefined;
-  if (isAdminApp) {
-    rawUrl = !isProd && process.env.ADMIN_DATABASE_URL_LOCAL
-      ? process.env.ADMIN_DATABASE_URL_LOCAL
-      : (process.env.ADMIN_DATABASE_URL || process.env.DATABASE_URL || process.env.DIRECT_URL);
-    if (!rawUrl) {
-      throw new Error(
-        "ADMIN_DATABASE_URL or DATABASE_URL is not set. Please provide a database connection string in your environment variables.",
-      );
-    }
-  } else {
-    // In production, ignore DATABASE_URL_LOCAL and always use the production DATABASE_URL
-    rawUrl = !isProd && process.env.DATABASE_URL_LOCAL
-      ? process.env.DATABASE_URL_LOCAL
-      : process.env.DATABASE_URL;
-  }
+  const rawUrl = resolveDatabaseUrl(process.env);
 
   let databaseUrl = rawUrl;
   if (databaseUrl && !databaseUrl.startsWith("file:")) {

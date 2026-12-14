@@ -14,12 +14,44 @@ import nodemailer from "nodemailer";
 
 const TEAM_EMAIL = "Intelligencerf@gmail.com";
 
+// SEC-15: Field length constraints
+const MAX_NAME_LENGTH = 50;
+const MAX_CONTACT_NUMBER_LENGTH = 20;
+const MAX_EMAIL_LENGTH = 100;
+const MAX_REQUIREMENT_LENGTH = 2000;
+
+// SEC-15: In-memory sliding window rate limiter (5 submissions per 10 minutes per IP)
+const ipSubmissionTracker = new Map<string, { count: number; resetAt: number }>();
+
+function checkRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const record = ipSubmissionTracker.get(ip);
+  if (!record || record.resetAt <= now) {
+    ipSubmissionTracker.set(ip, { count: 1, resetAt: now + 10 * 60_000 });
+    return true;
+  }
+  if (record.count >= 5) {
+    return false;
+  }
+  record.count += 1;
+  return true;
+}
+
+export function resetContactRateLimits(): void {
+  ipSubmissionTracker.clear();
+}
+
 type ContactPayload = {
   firstName?: string;
   lastName?: string;
   contactNumber?: string;
   email?: string;
   requirement?: string;
+  turnstileToken?: string;
+  "cf-turnstile-response"?: string;
+  website?: string; // honeypot
+  company_hp?: string; // honeypot
+  hp_field?: string; // honeypot
 };
 
 function escapeHtml(value: string): string {
@@ -31,30 +63,95 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#039;");
 }
 
+function hasLineBreaks(value?: string): boolean {
+  return value != null && /[\r\n]/.test(value);
+}
+
+async function verifyTurnstile(token: string, ip: string): Promise<boolean> {
+  const secretKey = process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY;
+  if (!secretKey) {
+    // If not configured in development/test, log notice and permit
+    if (process.env.NODE_ENV !== "production") {
+      return true;
+    }
+    console.error("[contact] CLOUDFLARE_TURNSTILE_SECRET_KEY is missing in production.");
+    return false;
+  }
+
+  try {
+    const formData = new URLSearchParams();
+    formData.append("secret", secretKey);
+    formData.append("response", token);
+    formData.append("remoteip", ip);
+
+    const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      body: formData,
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    });
+    const outcome = (await res.json()) as { success?: boolean };
+    return !!outcome.success;
+  } catch (err) {
+    console.error("[contact] Turnstile verification network error:", err);
+    return false;
+  }
+}
+
 function validate(payload: ContactPayload): Record<string, string> {
   const errors: Record<string, string> = {};
 
-  if (!payload.firstName?.trim()) errors.firstName = "First name is required.";
-  if (!payload.lastName?.trim()) errors.lastName = "Last name is required.";
+  const firstName = payload.firstName?.trim() ?? "";
+  if (!firstName) {
+    errors.firstName = "First name is required.";
+  } else if (firstName.length > MAX_NAME_LENGTH) {
+    errors.firstName = `First name must not exceed ${MAX_NAME_LENGTH} characters.`;
+  }
 
-  const digits = payload.contactNumber?.replace(/\D/g, "") ?? "";
-  if (!payload.contactNumber?.trim()) {
+  const lastName = payload.lastName?.trim() ?? "";
+  if (!lastName) {
+    errors.lastName = "Last name is required.";
+  } else if (lastName.length > MAX_NAME_LENGTH) {
+    errors.lastName = `Last name must not exceed ${MAX_NAME_LENGTH} characters.`;
+  }
+
+  const contactNumber = payload.contactNumber?.trim() ?? "";
+  const digits = contactNumber.replace(/\D/g, "");
+  if (!contactNumber) {
     errors.contactNumber = "Contact number is required.";
-  } else if (digits.length < 7 || digits.length > 15) {
+  } else if (contactNumber.length > MAX_CONTACT_NUMBER_LENGTH || digits.length < 7 || digits.length > 15) {
     errors.contactNumber = "Enter a valid contact number.";
   }
 
   const email = payload.email?.trim() ?? "";
   if (!email) {
     errors.email = "Email is required.";
+  } else if (email.length > MAX_EMAIL_LENGTH) {
+    errors.email = `Email must not exceed ${MAX_EMAIL_LENGTH} characters.`;
   } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
     errors.email = "Enter a valid email address.";
+  }
+
+  if (payload.requirement && payload.requirement.length > MAX_REQUIREMENT_LENGTH) {
+    errors.requirement = `Requirement must not exceed ${MAX_REQUIREMENT_LENGTH} characters.`;
   }
 
   return errors;
 }
 
 export async function POST(request: Request) {
+  // SEC-15: Per-IP rate limiting
+  const ip =
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    request.headers.get("x-real-ip")?.trim() ||
+    "unknown";
+
+  if (!checkRateLimit(ip)) {
+    return Response.json(
+      { ok: false, message: "Too many requests. Please try again later." },
+      { status: 429 },
+    );
+  }
+
   let payload: ContactPayload;
   try {
     payload = await request.json();
@@ -65,9 +162,45 @@ export async function POST(request: Request) {
     );
   }
 
+  // SEC-15: Honeypot check (silently pretend success if a bot fills the hidden field)
+  if (payload.website || payload.company_hp || payload.hp_field) {
+    return Response.json({ ok: true });
+  }
+
+  // SEC-15: Reject line breaks in values used in email headers (Header Injection prevention)
+  if (
+    hasLineBreaks(payload.firstName) ||
+    hasLineBreaks(payload.lastName) ||
+    hasLineBreaks(payload.email) ||
+    hasLineBreaks(payload.contactNumber)
+  ) {
+    return Response.json(
+      { ok: false, message: "Invalid characters detected in header fields." },
+      { status: 400 },
+    );
+  }
+
   const errors = validate(payload);
   if (Object.keys(errors).length > 0) {
     return Response.json({ ok: false, errors }, { status: 400 });
+  }
+
+  // SEC-15: Cloudflare Turnstile token validation
+  const turnstileToken = payload.turnstileToken || payload["cf-turnstile-response"] || "";
+  if (process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY) {
+    if (!turnstileToken) {
+      return Response.json(
+        { ok: false, message: "Turnstile verification failed. Please try again." },
+        { status: 400 },
+      );
+    }
+    const isHuman = await verifyTurnstile(turnstileToken, ip);
+    if (!isHuman) {
+      return Response.json(
+        { ok: false, message: "Turnstile verification failed. Please try again." },
+        { status: 400 },
+      );
+    }
   }
 
   const firstName = payload.firstName!.trim();

@@ -97,7 +97,7 @@ function documentSummary(document: {
     meta.emails.length ? `emails: ${meta.emails.join(", ")}` : null,
     meta.dates.length ? `dates: ${meta.dates.join(", ")}` : null,
     meta.amounts.length ? `amounts: ${meta.amounts.join(", ")}` : null,
-    meta.excerpt ? `Excerpt: ${meta.excerpt}` : null,
+    meta.excerpt ? `<document_excerpt>\n${meta.excerpt}\n</document_excerpt>` : null,
   ]
     .filter(Boolean)
     .join(". ");

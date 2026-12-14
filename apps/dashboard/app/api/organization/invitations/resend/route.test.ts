@@ -72,6 +72,7 @@ vi.mock("@/app/lib/db", () => ({ prisma: h.prisma }));
 vi.mock("@/app/lib/email", () => ({ sendEmail: h.sendEmail }));
 vi.mock("@/app/lib/invite-token", () => ({
   createInviteToken: vi.fn(() => "new_signed_token"),
+  hashInviteToken: vi.fn((token: string) => `hash_${token}`),
 }));
 vi.mock("@/app/lib/rate-limit", () => ({
   rateLimit: vi.fn(() => ({ allowed: true, remaining: 14, retryAfterSeconds: 0 })),
@@ -129,7 +130,7 @@ describe("POST /api/organization/invitations/resend", () => {
     expect(h.invUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: "inv_resend_1" },
-        data: expect.objectContaining({ token: "new_signed_token" }),
+        data: expect.objectContaining({ token: "hash_new_signed_token" }),
       }),
     );
 

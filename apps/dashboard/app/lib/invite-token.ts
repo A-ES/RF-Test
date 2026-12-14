@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual, randomBytes } from "node:crypto";
+import { createHmac, createHash, timingSafeEqual, randomBytes } from "node:crypto";
 
 /**
  * Invitation token format:
@@ -26,6 +26,38 @@ function getSecret(): string {
 
 function sign(payload: string): string {
   return createHmac("sha256", getSecret()).update(payload).digest("base64url");
+}
+
+/**
+ * Hash an invitation token for safe database storage (SEC-12).
+ * Plaintext tokens should never be stored in the database.
+ */
+export function hashInviteToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+/**
+ * Timing-safe comparison of provided invite token against stored token hash (SEC-12).
+ * Supports both pre-hashed tokens and legacy raw tokens.
+ */
+export function compareInviteTokenHashes(
+  providedToken: string,
+  storedHashOrToken: string,
+): boolean {
+  if (!providedToken || !storedHashOrToken) return false;
+
+  const providedHash = hashInviteToken(providedToken);
+  const isSha256Hex =
+    storedHashOrToken.length === 64 && /^[0-9a-f]{64}$/i.test(storedHashOrToken);
+  const expectedHash = isSha256Hex
+    ? storedHashOrToken
+    : hashInviteToken(storedHashOrToken);
+
+  const bufA = Buffer.from(providedHash, "utf8");
+  const bufB = Buffer.from(expectedHash, "utf8");
+
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
 }
 
 export function createInviteToken(

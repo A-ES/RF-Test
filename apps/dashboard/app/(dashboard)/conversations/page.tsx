@@ -968,6 +968,33 @@ export default function ConversationsPage() {
 
               {/* ── Channel Composer ── */}
               <div className="p-3 border-t border-white/[0.06] bg-white/[0.015] space-y-2">
+                {/* ── Human Approval Queue Banner (SEC-14) ── */}
+                {aiContext?.draftReply && (
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5 text-amber-400 font-medium">
+                        <AlertTriangle className="size-3.5" />
+                        <span>Pending Human Approval ({aiContext.intent || activeConv?.aiIntent || "review"})</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setReplyText(aiContext.draftReply)}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] font-medium transition-colors"
+                      >
+                        Use Draft in Reply
+                      </button>
+                    </div>
+                    <p className="text-white/80 italic bg-black/20 p-2 rounded-lg border border-white/5 font-mono text-[11px]">
+                      &ldquo;{aiContext.draftReply}&rdquo;
+                    </p>
+                    {aiContext.reason && (
+                      <p className="text-[10px] text-white/50">
+                        Reason held: {aiContext.reason}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {/* Channel constraints notice */}
                 {isWhatsApp ? (
                   <div className="flex items-center justify-between text-[10px] text-emerald-400/80 font-mono px-1">

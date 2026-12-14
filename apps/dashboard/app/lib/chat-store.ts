@@ -4,8 +4,9 @@
  * Provides a localized persistence layer for Ask RF conversation sessions,
  * scoped per tenant (organizationId) and authenticated user (userId).
  * 
- * Guaranteed SSR-safe: all localStorage interactions are guarded by window checks
+ * Guaranteed SSR-safe: all sessionStorage interactions are guarded by window checks
  * and wrapped in try/catch to never crash the client on blocked or full storage.
+ * Per SEC-20, chat history is stored in sessionStorage and cleared on logout.
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
@@ -117,7 +118,7 @@ export const chatStore = {
     if (typeof window === "undefined") return [];
     try {
       const key = getChatStorageKey(organizationId, userId);
-      const raw = window.localStorage.getItem(key);
+      const raw = window.sessionStorage.getItem(key);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return [];
@@ -158,7 +159,7 @@ export const chatStore = {
       } else {
         updated = [chat, ...current];
       }
-      window.localStorage.setItem(key, JSON.stringify(updated));
+      window.sessionStorage.setItem(key, JSON.stringify(updated));
       memoryCache[key] = updated.sort((a, b) => {
         if (a.pinned && !b.pinned) return -1;
         if (!a.pinned && b.pinned) return 1;
@@ -217,7 +218,7 @@ export const chatStore = {
       const key = getChatStorageKey(organizationId, userId);
       const current = this.list(organizationId, userId);
       const filtered = current.filter((c) => c.id !== chatId);
-      window.localStorage.setItem(key, JSON.stringify(filtered));
+      window.sessionStorage.setItem(key, JSON.stringify(filtered));
       memoryCache[key] = filtered;
       scheduleDeferredEmit({
         chatId,
@@ -227,6 +228,31 @@ export const chatStore = {
       });
     } catch (e) {
       console.warn("Failed to delete chat from storage:", e);
+    }
+  },
+
+  /**
+   * SEC-20: Clears Ask-RF chat history from sessionStorage on logout.
+   */
+  clear(organizationId?: string, userId?: string): void {
+    if (typeof window === "undefined") return;
+    try {
+      if (organizationId && userId) {
+        const key = getChatStorageKey(organizationId, userId);
+        window.sessionStorage.removeItem(key);
+        delete memoryCache[key];
+      } else {
+        for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
+          const key = window.sessionStorage.key(i);
+          if (key && key.startsWith(STORAGE_PREFIX)) {
+            window.sessionStorage.removeItem(key);
+            delete memoryCache[key];
+          }
+        }
+      }
+      notifyListeners();
+    } catch (e) {
+      console.warn("Failed to clear chat storage:", e);
     }
   },
 };

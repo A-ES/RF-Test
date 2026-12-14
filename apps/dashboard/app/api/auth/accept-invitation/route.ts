@@ -1,8 +1,10 @@
 import { getSession, setSessionCookie } from "@/app/lib/session";
 import { prisma } from "@/app/lib/db";
-import { verifyInviteToken } from "@/app/lib/invite-token";
+import { verifyInviteToken, compareInviteTokenHashes } from "@/app/lib/invite-token";
 import { writeAuditLog } from "@/app/lib/audit";
 import { hashPassword } from "@rf-intelligence/db";
+import { rateLimit } from "@/app/lib/rate-limit";
+import { checkAuthRateLimit, recordAuthFailure } from "@/app/lib/auth-rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -31,6 +33,20 @@ function json(body: unknown, status = 200): Response {
  *   9. Issue a session cookie and return the new user.
  */
 export async function POST(request: Request): Promise<Response> {
+  // SEC-08 & SEC-12: Rate limiting on accept-invitation route
+  const ip =
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+
+  const ipCheck = await checkAuthRateLimit({ ip, email: "anonymous", action: "accept-invitation" });
+  if (!ipCheck.allowed) {
+    return json({ error: "Too many attempts. Please try again later." }, 429);
+  }
+
+  const rl = rateLimit(`accept-invite:${ip}`, 10, 60_000);
+  if (!rl.allowed) {
+    return json({ error: "Too many attempts. Please try again later." }, 429);
+  }
+
   // Already logged-in users should not accept invitations.
   const existing = await getSession();
   if (existing) return json({ error: "Already authenticated" }, 409);
@@ -64,6 +80,7 @@ export async function POST(request: Request): Promise<Response> {
   // 1. Verify cryptographic signature + TTL.
   const decoded = verifyInviteToken(token);
   if (!decoded) {
+    await recordAuthFailure({ ip, email: "invalid_token", action: "ACCEPT_INVITATION_FAILED" });
     return json({ error: "Invitation link is invalid or has expired" }, 400);
   }
 
@@ -72,6 +89,7 @@ export async function POST(request: Request): Promise<Response> {
     where: { id: decoded.iid },
     select: {
       id: true,
+      token: true,
       organizationId: true,
       email: true,
       role: true,
@@ -82,9 +100,33 @@ export async function POST(request: Request): Promise<Response> {
   });
 
   if (!invitation) {
+    await recordAuthFailure({ ip, email: "unknown", action: "ACCEPT_INVITATION_FAILED" });
     return json({ error: "Invitation not found" }, 404);
   }
+
+  // SEC-08: Check rate limit for IP and email combination
+  const emailRateLimit = await checkAuthRateLimit({ ip, email: invitation.email, action: "accept-invitation" });
+  if (!emailRateLimit.allowed) {
+    return json({ error: "Too many attempts. Please try again later." }, 429);
+  }
+
+  // SEC-12: Compare tokens with timingSafeEqual against stored hash
+  if (!compareInviteTokenHashes(token, invitation.token)) {
+    await recordAuthFailure({
+      ip,
+      email: invitation.email,
+      action: "ACCEPT_INVITATION_FAILED",
+      organizationId: invitation.organizationId,
+    });
+    return json({ error: "Invitation link is invalid or has expired" }, 400);
+  }
   if (invitation.status !== "PENDING") {
+    await recordAuthFailure({
+      ip,
+      email: invitation.email,
+      action: "ACCEPT_INVITATION_FAILED",
+      organizationId: invitation.organizationId,
+    });
     return json(
       {
         error:
@@ -130,6 +172,7 @@ export async function POST(request: Request): Promise<Response> {
         name,
         email: invitation.email,
         passwordHash,
+        sessionVersion: 1,
         role: invitation.role,
         avatarInitials: initials,
         jobTitle: invitation.jobTitle,

@@ -78,6 +78,31 @@ describe("POST /api/orders/:id/pay (Payment & Rule 1 Guardrail)", () => {
     vi.clearAllMocks();
   });
 
+  it("returns 404 when order is not found in session organization", async () => {
+    h.getSession.mockResolvedValue({
+      userId: "usr_client_admin",
+      organizationId: "org_test",
+      role: "CLIENT_ADMIN",
+      name: "Client Admin",
+      email: "clientadmin@example.com",
+    });
+
+    h.prisma.order.findFirst.mockResolvedValue(null);
+
+    const res = await payRoute(
+      new Request("http://localhost/api/orders/ord_other_org/pay", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paymentReference: "RAZORPAY-PAY-123" }),
+      }),
+      makeContext("ord_other_org"),
+    );
+
+    expect(res.status).toBe(404);
+    const data = await res.json();
+    expect(data.error).toBe("Order not found");
+  });
+
   it("Rule 1: REJECTS payment for unapproved order with HTTP 412 (Precondition Failed)", async () => {
     h.getSession.mockResolvedValue({
       userId: "usr_client_admin",

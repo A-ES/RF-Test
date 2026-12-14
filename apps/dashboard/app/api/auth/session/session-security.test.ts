@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createSessionToken, verifySessionToken, getSession } from "@/app/lib/session";
+import {
+  createSessionToken,
+  verifySessionToken,
+  getSession,
+  revokeAllUserSessions,
+  invalidateSessionCache,
+} from "@/app/lib/session";
 
 const h = vi.hoisted(() => {
   const users = [
@@ -9,6 +15,7 @@ const h = vi.hoisted(() => {
       name: "Alice Smith",
       email: "alice@acme.com",
       role: "ADMIN",
+      sessionVersion: 1,
     },
     {
       id: "usr_bob",
@@ -16,6 +23,7 @@ const h = vi.hoisted(() => {
       name: "Bob Jones",
       email: "bob@globex.com",
       role: "MEMBER",
+      sessionVersion: 1,
     },
   ];
 
@@ -49,6 +57,16 @@ vi.mock("@/app/lib/db", () => ({
           ...u,
           organization: org,
         };
+      }),
+      update: vi.fn(async (args: { where: { id: string }; data: any }) => {
+        const u = h.users.find((user) => user.id === args.where.id);
+        if (!u) return null;
+        if (args.data.sessionVersion?.increment) {
+          u.sessionVersion = (u.sessionVersion || 1) + args.data.sessionVersion.increment;
+        } else if (typeof args.data.sessionVersion === "number") {
+          u.sessionVersion = args.data.sessionVersion;
+        }
+        return u;
       }),
     },
     organization: {
@@ -122,6 +140,23 @@ describe("Session & Tenant Isolation Security", () => {
       // Must strictly match Alice's DB organization (org_acme), ignoring headers
       expect(json.organization.id).toBe("org_acme");
       expect(json.organization.name).toBe("Acme Corp");
+    });
+
+    it("SEC-07: rejects token when user sessionVersion has been incremented (logout or password reset)", async () => {
+      // Alice has sessionVersion 1
+      const initialToken = createSessionToken("usr_alice", 1);
+      h.cookiesStore.set("rf_session", initialToken);
+
+      const session1 = await getSession();
+      expect(session1).not.toBeNull();
+      expect(session1?.userId).toBe("usr_alice");
+
+      // Password changed or logout occurred: increment sessionVersion via revokeAllUserSessions
+      await revokeAllUserSessions("usr_alice");
+
+      // Request with initialToken (sv = 1) must be rejected
+      const session2 = await getSession();
+      expect(session2).toBeNull();
     });
   });
 });

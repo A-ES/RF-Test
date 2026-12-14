@@ -139,6 +139,7 @@ model User {
   name           String
   email          String   @unique
   passwordHash   String?  // null for demo/seed users; set when an invited user accepts
+  sessionVersion Int      @default(1)
   role           Role     @default(MEMBER)
   avatarInitials String
   isRFTeam       Boolean  @default(false)

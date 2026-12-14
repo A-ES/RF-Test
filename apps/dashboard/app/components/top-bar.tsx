@@ -21,6 +21,7 @@ import {
   type RealtimeEvent,
 } from "@/app/lib/realtime/use-org-realtime";
 import { useSession } from "@/app/providers/session-provider";
+import { chatStore } from "@/app/lib/chat-store";
 
 // ─── Page title map ───────────────────────────────────────────────────────────
 
@@ -334,11 +335,13 @@ function UserMenu() {
 
   const handleSignOut = async () => {
     try {
+      chatStore.clear();
       await fetch("/api/auth/logout", { method: "POST" });
       if (typeof window !== "undefined") {
         window.location.href = "/login";
       }
     } catch {
+      chatStore.clear();
       if (typeof window !== "undefined") {
         window.location.href = "/login";
       }

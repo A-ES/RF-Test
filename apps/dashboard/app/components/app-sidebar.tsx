@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { chatStore } from "@/app/lib/chat-store";
 import Link from "next/link";
 import Image from "next/image";
 import { usePathname, useRouter } from "next/navigation";
@@ -129,6 +130,7 @@ export function AppSidebar({ collapsed, onToggle }: AppSidebarProps) {
 
   async function handleLogout() {
     setLoggingOut(true);
+    chatStore.clear();
     await fetch("/api/auth/logout", { method: "POST" });
     router.push("/login");
     router.refresh();

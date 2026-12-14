@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { hashPassword } from "@rf-intelligence/db";
 import { createHash } from "node:crypto";
+import { resetAuthRateLimits } from "@/app/lib/auth-rate-limit";
 
 const h = vi.hoisted(() => {
   const auditCreate = vi.fn(async () => ({}));
@@ -58,6 +59,7 @@ function makeRequest(body: unknown, ip = "127.0.0.1"): Request {
 describe("POST /api/auth/login", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetAuthRateLimits();
   });
 
   it("returns 400 when body is invalid JSON", async () => {
@@ -180,5 +182,22 @@ describe("POST /api/auth/login", () => {
         passwordHash: expect.stringMatching(/^scrypt\$16384\$8\$1\$/),
       },
     });
+  });
+
+  it("SEC-08: rate limits login to 5 attempts per 15 minutes per IP and email combination with generic 429", async () => {
+    const ip = "203.0.113.15";
+    const email = "victim@example.com";
+    h.userFindUnique.mockResolvedValue(null);
+
+    for (let i = 0; i < 5; i++) {
+      const res = await POST(makeRequest({ email, password: "wrongpassword" }, ip));
+      expect(res.status).toBe(401);
+    }
+
+    // 6th attempt should hit rate limit lockout with generic 429
+    const limitedRes = await POST(makeRequest({ email, password: "wrongpassword" }, ip));
+    expect(limitedRes.status).toBe(429);
+    const json = await limitedRes.json();
+    expect(json.error).toBe("Too many attempts. Please try again later.");
   });
 });

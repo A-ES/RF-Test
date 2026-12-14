@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resetRateLimit } from "@/app/lib/rate-limit";
+import { resetAuthRateLimits } from "@/app/lib/auth-rate-limit";
 
 // ─── hoisted mocks ────────────────────────────────────────────────────────────
 
 const h = vi.hoisted(() => {
   const invitation = {
     id: "inv_1",
+    token: "tok_valid",
     organizationId: "org_a",
     email: "invitee@acme.com",
     role: "MEMBER",
@@ -51,6 +54,7 @@ const h = vi.hoisted(() => {
 
   // verifyInviteToken returns a valid payload by default
   const verifyInviteToken = vi.fn(() => ({ iid: "inv_1", iat: Date.now() }) as { iid: string; iat: number } | null);
+  const compareInviteTokenHashes = vi.fn((_provided: string, _stored: string) => true);
 
   return {
     invitation,
@@ -63,6 +67,7 @@ const h = vi.hoisted(() => {
     setSessionCookie,
     getSession,
     verifyInviteToken,
+    compareInviteTokenHashes,
     prisma: {
       invitation: { findUnique: invFindUnique, update: invUpdate },
       user: { findUnique: userFindUnique },
@@ -79,14 +84,19 @@ vi.mock("@/app/lib/session", () => ({
 vi.mock("@/app/lib/db", () => ({ prisma: h.prisma }));
 vi.mock("@/app/lib/invite-token", () => ({
   verifyInviteToken: h.verifyInviteToken,
+  compareInviteTokenHashes: h.compareInviteTokenHashes,
 }));
 
 import { POST } from "./route";
 
-function postRequest(body: unknown): Request {
+function postRequest(body: unknown, ip?: string): Request {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (ip) {
+    headers["x-forwarded-for"] = ip;
+  }
   return new Request("http://localhost/api/auth/accept-invitation", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
 }
@@ -97,7 +107,11 @@ const VALID_BODY = {
   password: "securepassword",
 };
 
-beforeEach(() => vi.clearAllMocks());
+beforeEach(() => {
+  vi.clearAllMocks();
+  resetRateLimit();
+  resetAuthRateLimits();
+});
 
 describe("POST /api/auth/accept-invitation", () => {
   it("creates a user, marks invitation accepted, and sets a session cookie", async () => {
@@ -162,6 +176,43 @@ describe("POST /api/auth/accept-invitation", () => {
     const res = await POST(postRequest(VALID_BODY));
     expect(res.status).toBe(409);
     expect(h.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("SEC-12: returns 400 when provided token does not match stored hash", async () => {
+    h.verifyInviteToken.mockReturnValueOnce({ iid: "inv_1", iat: Date.now() });
+    h.compareInviteTokenHashes.mockReturnValueOnce(false);
+
+    const res = await POST(postRequest(VALID_BODY));
+    expect(res.status).toBe(400);
+    const data = await res.json();
+    expect(data.error).toContain("invalid or has expired");
+  });
+
+  it("SEC-12: enforces rate limiting on accept-invitation route (returns 429)", async () => {
+    const ip = "192.168.10.99";
+    for (let i = 0; i < 10; i++) {
+      await POST(postRequest({ token: "invalid" }, ip));
+    }
+    const rateLimitedRes = await POST(postRequest({ token: "invalid" }, ip));
+    expect(rateLimitedRes.status).toBe(429);
+    const data = await rateLimitedRes.json();
+    expect(data.error).toContain("Too many attempts");
+  });
+
+  it("SEC-08: rate limits accept-invitation to 5 attempts per 15 minutes per IP and email combination with generic 429", async () => {
+    const ip = "192.168.10.120";
+    h.verifyInviteToken.mockReturnValue({ iid: "inv_1", iat: Date.now() });
+    h.compareInviteTokenHashes.mockReturnValue(false); // failures
+
+    for (let i = 0; i < 5; i++) {
+      const res = await POST(postRequest(VALID_BODY, ip));
+      expect(res.status).toBe(400);
+    }
+
+    const limitedRes = await POST(postRequest(VALID_BODY, ip));
+    expect(limitedRes.status).toBe(429);
+    const json = await limitedRes.json();
+    expect(json.error).toBe("Too many attempts. Please try again later.");
   });
 
   it("returns 400 when the token is missing", async () => {
